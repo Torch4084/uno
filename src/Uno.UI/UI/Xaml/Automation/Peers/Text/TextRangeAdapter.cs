@@ -342,6 +342,31 @@ internal sealed partial class TextRangeAdapter : ITextRangeProvider
 				{
 					ExpandToWord(TextPatternRangeEndpoint.Start, this, -1, out _);
 				}
+				else if (_pStartTextPointer.GetPlainTextPosition().GetTextContainer() is { } wordContainer)
+				{
+					// After the last word a step forward passes only element tags: it counts no word and leaves the start
+					// where it is. The word before is still the enclosing one, unless the start can't move at all.
+					var start = new TextPosition(_pStartTextPointer.GetPlainTextPosition());
+					TextBoxHelpers.GetAdjacentWordNavigationBoundaryPosition(
+						wordContainer,
+						start,
+						FindBoundaryType.ForwardIncludeTrailingWhitespace,
+						TagConversion.Default,
+						out var next,
+						out _);
+					if (next != start)
+					{
+						// Take the step anyway, with both ends, as one that counts does: the range ends where it ends when it is
+						// expanded from inside the last word.
+						ValidateAndAdjust(TextPatternRangeEndpoint.Start, next.GetPlainPosition(), this, out _);
+						ExpandToWord(TextPatternRangeEndpoint.Start, this, -1, out var wordsBack);
+						if (wordsBack == 0)
+						{
+							// There is no word before either, as in an empty paragraph: the range starts where it did.
+							ValidateAndAdjust(TextPatternRangeEndpoint.Start, start.GetPlainPosition(), this, out _);
+						}
+					}
+				}
 				break;
 			case TextUnit.Line:
 				IsAtEmptyLine(out var bIsEmptyLine); // Empty line is already an enclosing unit.
@@ -1244,10 +1269,14 @@ internal sealed partial class TextRangeAdapter : ITextRangeProvider
 		pnCount = moveCount;
 	}
 
+	// A step that crosses no text isn't a word: it isn't counted, and the position stays where the last counted step
+	// ended. This is the fix proposed in microsoft/microsoft-ui-xaml#13252 for microsoft/microsoft-ui-xaml#13076, not
+	// WinUI's behavior.
 	internal static void MoveByWord(int count, out uint movedCount, ref PlainTextPosition plainTextPosition)
 	{
 		uint posCount = count >= 0 ? (uint)count : (uint)-count;
 		var curPosition = new TextPosition(plainTextPosition);
+		var committedPosition = curPosition;
 		uint moveCount = 0;
 
 		// WinUI takes the container as _In_opt_; without one there is nothing to walk.
@@ -1257,7 +1286,7 @@ internal sealed partial class TextRangeAdapter : ITextRangeProvider
 			return;
 		}
 
-		for (uint i = 0; i < posCount; i++)
+		while (moveCount < posCount)
 		{
 			TextBoxHelpers.GetAdjacentWordNavigationBoundaryPosition(
 				container,
@@ -1267,19 +1296,56 @@ internal sealed partial class TextRangeAdapter : ITextRangeProvider
 				out var nextPosition,
 				out _);
 
-			if (curPosition != nextPosition)
-			{
-				curPosition = nextPosition;
-				moveCount++;
-			}
-			else
+			if (curPosition == nextPosition)
 			{
 				break;
+			}
+
+			if (!curPosition.GetOffset(out var curOffset) || !nextPosition.GetOffset(out var nextOffset))
+			{
+				break;
+			}
+
+			// A step that crosses no text only passes reserved positions or element tags.
+			var isWord = HasTextBetween(container, Math.Min(curOffset, nextOffset), Math.Max(curOffset, nextOffset));
+
+			curPosition = nextPosition;
+			if (isWord)
+			{
+				moveCount++;
+				committedPosition = curPosition;
 			}
 		}
 
 		movedCount = moveCount;
-		plainTextPosition = curPosition.GetPlainPosition();
+		plainTextPosition = committedPosition.GetPlainPosition();
+	}
+
+	// Whether the positions between two offsets hold text, as GetText with newlines counts it: a character, a LineBreak
+	// or the end of a Paragraph. Stops at the first one and copies nothing.
+	private static bool HasTextBetween(ITextContainer textContainer, uint startOffset, uint endOffset)
+	{
+		textContainer.GetPositionCount(out var positionCount);
+		var position = startOffset;
+		while (position < Math.Min(endOffset, positionCount))
+		{
+			textContainer.GetRun(position, out _, out _, out var nestingType, out var nestedElement, out var characters, out var runLength);
+			if (!characters.IsEmpty
+				|| (nestingType == TextNestingType.CloseNesting && nestedElement is Paragraph)
+				|| (nestingType == TextNestingType.NestedContent && nestedElement is LineBreak))
+			{
+				return true;
+			}
+
+			if (runLength == 0)
+			{
+				break;
+			}
+
+			position += runLength;
+		}
+
+		return false;
 	}
 
 	internal static void ExpandToLine(
